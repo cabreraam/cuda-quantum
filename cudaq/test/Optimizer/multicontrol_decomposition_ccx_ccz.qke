@@ -1,0 +1,208 @@
+// ========================================================================== //
+// Copyright (c) 2026 NVIDIA Corporation & Affiliates.                        //
+// All rights reserved.                                                       //
+//                                                                            //
+// This source code and the accompanying materials are made available under   //
+// the terms of the Apache License 2.0 which accompanies this distribution.   //
+// ========================================================================== //
+
+// RUN: cudaq-opt -pass-pipeline='builtin.module(func.func(multicontrol-decomposition))' %s | FileCheck %s --check-prefix=DEFAULT
+// RUN: cudaq-opt -pass-pipeline='builtin.module(func.func(multicontrol-decomposition{decompose-ccx-ccz=false}))' %s | FileCheck %s --check-prefix=DEFAULT
+// RUN: cudaq-opt -verify-each -pass-pipeline='builtin.module(func.func(multicontrol-decomposition{decompose-ccx-ccz=true}))' %s | FileCheck %s --check-prefix=EXPAND --implicit-check-not='quake.{{[xz]}} {{\[[^]]*,}}'
+// RUN: cudaq-opt -pass-pipeline='builtin.module(func.func(multicontrol-decomposition{decompose-ccx-ccz=true}))' %s | CircuitCheck %s
+// RUN: cudaq-opt -verify-each -pass-pipeline='builtin.module(decomposition{enable-patterns=CCXToCCZ,CCZToCX})' %s | CircuitCheck %s
+
+// Expand CCX/CCZ without ancillas, preserving all control polarities.
+// DEFAULT-LABEL: func.func @ccx_0(
+// DEFAULT-NEXT: quake.x [
+// EXPAND-LABEL: func.func @ccx_0(
+// EXPAND-NOT: quake.alloca
+// EXPAND: quake.t<adj>
+// EXPAND-NOT: quake.alloca
+// EXPAND: return
+func.func @ccx_0(%a: !quake.ref, %b: !quake.ref, %t: !quake.ref) {
+  quake.x [%a, %b] %t : (!quake.ref, !quake.ref, !quake.ref) -> ()
+  return
+}
+
+func.func @ccx_1(%a: !quake.ref, %b: !quake.ref, %t: !quake.ref) {
+  quake.x [%a, %b neg [true, false]] %t : (!quake.ref, !quake.ref, !quake.ref) -> ()
+  return
+}
+
+func.func @ccx_2(%a: !quake.ref, %b: !quake.ref, %t: !quake.ref) {
+  quake.x [%a, %b neg [false, true]] %t : (!quake.ref, !quake.ref, !quake.ref) -> ()
+  return
+}
+
+func.func @ccx_3(%a: !quake.ref, %b: !quake.ref, %t: !quake.ref) {
+  quake.x [%a, %b neg [true, true]] %t : (!quake.ref, !quake.ref, !quake.ref) -> ()
+  return
+}
+
+// DEFAULT-LABEL: func.func @ccz_0(
+// DEFAULT-NEXT: quake.z [
+// EXPAND-LABEL: func.func @ccz_0(
+// EXPAND-NOT: quake.alloca
+// EXPAND: quake.t<adj>
+// EXPAND-NOT: quake.alloca
+// EXPAND: return
+func.func @ccz_0(%a: !quake.ref, %b: !quake.ref, %t: !quake.ref) {
+  quake.z [%a, %b] %t : (!quake.ref, !quake.ref, !quake.ref) -> ()
+  return
+}
+
+func.func @ccz_1(%a: !quake.ref, %b: !quake.ref, %t: !quake.ref) {
+  quake.z [%a, %b neg [true, false]] %t : (!quake.ref, !quake.ref, !quake.ref) -> ()
+  return
+}
+
+func.func @ccz_2(%a: !quake.ref, %b: !quake.ref, %t: !quake.ref) {
+  quake.z [%a, %b neg [false, true]] %t : (!quake.ref, !quake.ref, !quake.ref) -> ()
+  return
+}
+
+func.func @ccz_3(%a: !quake.ref, %b: !quake.ref, %t: !quake.ref) {
+  quake.z [%a, %b neg [true, true]] %t : (!quake.ref, !quake.ref, !quake.ref) -> ()
+  return
+}
+
+// Generated CCX gates in preparation, the middle operation, and restoration
+// must also expand. CircuitCheck verifies the ancillas return to zero.
+func.func @generated_ccx(%a: !quake.ref, %b: !quake.ref, %c: !quake.ref, %d: !quake.ref, %t: !quake.ref) {
+  quake.x [%a, %b, %c, %d neg [false, true, true, true]] %t : (!quake.ref, !quake.ref, !quake.ref, !quake.ref, !quake.ref) -> ()
+  quake.z [%a, %b, %c neg [true, false, true]] %t : (!quake.ref, !quake.ref, !quake.ref, !quake.ref) -> ()
+  %angle = arith.constant 0.7 : f64
+  quake.r1<adj> (%angle) [%a, %b, %c] %t : (f64, !quake.ref, !quake.ref, !quake.ref, !quake.ref) -> ()
+  return
+}
+
+// Static vector controls are extracted before direct expansion.
+func.func @vector_ccz(%v: !quake.veq<2>, %t: !quake.ref) {
+  quake.z [%v] %t : (!quake.veq<2>, !quake.ref) -> ()
+  return
+}
+
+// Unwrap reference arguments so CircuitCheck can compare the complete unitary
+// while the pass must thread the wire values through direct and generated gates.
+func.func @wire_gates(%a: !quake.ref, %b: !quake.ref, %c: !quake.ref, %t: !quake.ref) {
+  %a0 = quake.unwrap %a : (!quake.ref) -> !quake.wire
+  %b0 = quake.unwrap %b : (!quake.ref) -> !quake.wire
+  %c0 = quake.unwrap %c : (!quake.ref) -> !quake.wire
+  %t0 = quake.unwrap %t : (!quake.ref) -> !quake.wire
+  %r:3 = quake.x [%a0, %b0 neg [false, true]] %t0 : (!quake.wire, !quake.wire, !quake.wire) -> (!quake.wire, !quake.wire, !quake.wire)
+  %s:4 = quake.z [%r#0, %r#1, %c0 neg [true, false, true]] %r#2 : (!quake.wire, !quake.wire, !quake.wire, !quake.wire) -> (!quake.wire, !quake.wire, !quake.wire, !quake.wire)
+  %angle = arith.constant 0.7 : f64
+  %u:4 = quake.r1<adj> (%angle) [%s#0, %s#1, %s#2] %s#3 : (f64, !quake.wire, !quake.wire, !quake.wire, !quake.wire) -> (!quake.wire, !quake.wire, !quake.wire, !quake.wire)
+  quake.wrap %u#0 to %a : !quake.wire, !quake.ref
+  quake.wrap %u#1 to %b : !quake.wire, !quake.ref
+  quake.wrap %u#2 to %c : !quake.wire, !quake.ref
+  quake.wrap %u#3 to %t : !quake.wire, !quake.ref
+  return
+}
+
+// Follow each expanded gate with asymmetric operations on its results to catch
+// control-wire permutations when normalizing the negative second control.
+func.func @wire_ccx_0(%a: !quake.ref, %b: !quake.ref, %t: !quake.ref) {
+  %a0 = quake.unwrap %a : (!quake.ref) -> !quake.wire
+  %b0 = quake.unwrap %b : (!quake.ref) -> !quake.wire
+  %t0 = quake.unwrap %t : (!quake.ref) -> !quake.wire
+  %r:3 = quake.x [%a0, %b0] %t0 : (!quake.wire, !quake.wire, !quake.wire) -> (!quake.wire, !quake.wire, !quake.wire)
+  %a1 = quake.h %r#0 : (!quake.wire) -> !quake.wire
+  %s:2 = quake.x [%r#1] %r#2 : (!quake.wire, !quake.wire) -> (!quake.wire, !quake.wire)
+  quake.wrap %a1 to %a : !quake.wire, !quake.ref
+  quake.wrap %s#0 to %b : !quake.wire, !quake.ref
+  quake.wrap %s#1 to %t : !quake.wire, !quake.ref
+  return
+}
+
+func.func @wire_ccx_1(%a: !quake.ref, %b: !quake.ref, %t: !quake.ref) {
+  %a0 = quake.unwrap %a : (!quake.ref) -> !quake.wire
+  %b0 = quake.unwrap %b : (!quake.ref) -> !quake.wire
+  %t0 = quake.unwrap %t : (!quake.ref) -> !quake.wire
+  %r:3 = quake.x [%a0, %b0 neg [true, false]] %t0 : (!quake.wire, !quake.wire, !quake.wire) -> (!quake.wire, !quake.wire, !quake.wire)
+  %a1 = quake.h %r#0 : (!quake.wire) -> !quake.wire
+  %s:2 = quake.x [%r#1] %r#2 : (!quake.wire, !quake.wire) -> (!quake.wire, !quake.wire)
+  quake.wrap %a1 to %a : !quake.wire, !quake.ref
+  quake.wrap %s#0 to %b : !quake.wire, !quake.ref
+  quake.wrap %s#1 to %t : !quake.wire, !quake.ref
+  return
+}
+
+func.func @wire_ccx_2(%a: !quake.ref, %b: !quake.ref, %t: !quake.ref) {
+  %a0 = quake.unwrap %a : (!quake.ref) -> !quake.wire
+  %b0 = quake.unwrap %b : (!quake.ref) -> !quake.wire
+  %t0 = quake.unwrap %t : (!quake.ref) -> !quake.wire
+  %r:3 = quake.x [%a0, %b0 neg [false, true]] %t0 : (!quake.wire, !quake.wire, !quake.wire) -> (!quake.wire, !quake.wire, !quake.wire)
+  %a1 = quake.h %r#0 : (!quake.wire) -> !quake.wire
+  %s:2 = quake.x [%r#1] %r#2 : (!quake.wire, !quake.wire) -> (!quake.wire, !quake.wire)
+  quake.wrap %a1 to %a : !quake.wire, !quake.ref
+  quake.wrap %s#0 to %b : !quake.wire, !quake.ref
+  quake.wrap %s#1 to %t : !quake.wire, !quake.ref
+  return
+}
+
+func.func @wire_ccx_3(%a: !quake.ref, %b: !quake.ref, %t: !quake.ref) {
+  %a0 = quake.unwrap %a : (!quake.ref) -> !quake.wire
+  %b0 = quake.unwrap %b : (!quake.ref) -> !quake.wire
+  %t0 = quake.unwrap %t : (!quake.ref) -> !quake.wire
+  %r:3 = quake.x [%a0, %b0 neg [true, true]] %t0 : (!quake.wire, !quake.wire, !quake.wire) -> (!quake.wire, !quake.wire, !quake.wire)
+  %a1 = quake.h %r#0 : (!quake.wire) -> !quake.wire
+  %s:2 = quake.x [%r#1] %r#2 : (!quake.wire, !quake.wire) -> (!quake.wire, !quake.wire)
+  quake.wrap %a1 to %a : !quake.wire, !quake.ref
+  quake.wrap %s#0 to %b : !quake.wire, !quake.ref
+  quake.wrap %s#1 to %t : !quake.wire, !quake.ref
+  return
+}
+
+func.func @wire_ccz_0(%a: !quake.ref, %b: !quake.ref, %t: !quake.ref) {
+  %a0 = quake.unwrap %a : (!quake.ref) -> !quake.wire
+  %b0 = quake.unwrap %b : (!quake.ref) -> !quake.wire
+  %t0 = quake.unwrap %t : (!quake.ref) -> !quake.wire
+  %r:3 = quake.z [%a0, %b0] %t0 : (!quake.wire, !quake.wire, !quake.wire) -> (!quake.wire, !quake.wire, !quake.wire)
+  %a1 = quake.h %r#0 : (!quake.wire) -> !quake.wire
+  %s:2 = quake.x [%r#1] %r#2 : (!quake.wire, !quake.wire) -> (!quake.wire, !quake.wire)
+  quake.wrap %a1 to %a : !quake.wire, !quake.ref
+  quake.wrap %s#0 to %b : !quake.wire, !quake.ref
+  quake.wrap %s#1 to %t : !quake.wire, !quake.ref
+  return
+}
+
+func.func @wire_ccz_1(%a: !quake.ref, %b: !quake.ref, %t: !quake.ref) {
+  %a0 = quake.unwrap %a : (!quake.ref) -> !quake.wire
+  %b0 = quake.unwrap %b : (!quake.ref) -> !quake.wire
+  %t0 = quake.unwrap %t : (!quake.ref) -> !quake.wire
+  %r:3 = quake.z [%a0, %b0 neg [true, false]] %t0 : (!quake.wire, !quake.wire, !quake.wire) -> (!quake.wire, !quake.wire, !quake.wire)
+  %a1 = quake.h %r#0 : (!quake.wire) -> !quake.wire
+  %s:2 = quake.x [%r#1] %r#2 : (!quake.wire, !quake.wire) -> (!quake.wire, !quake.wire)
+  quake.wrap %a1 to %a : !quake.wire, !quake.ref
+  quake.wrap %s#0 to %b : !quake.wire, !quake.ref
+  quake.wrap %s#1 to %t : !quake.wire, !quake.ref
+  return
+}
+
+func.func @wire_ccz_2(%a: !quake.ref, %b: !quake.ref, %t: !quake.ref) {
+  %a0 = quake.unwrap %a : (!quake.ref) -> !quake.wire
+  %b0 = quake.unwrap %b : (!quake.ref) -> !quake.wire
+  %t0 = quake.unwrap %t : (!quake.ref) -> !quake.wire
+  %r:3 = quake.z [%a0, %b0 neg [false, true]] %t0 : (!quake.wire, !quake.wire, !quake.wire) -> (!quake.wire, !quake.wire, !quake.wire)
+  %a1 = quake.h %r#0 : (!quake.wire) -> !quake.wire
+  %s:2 = quake.x [%r#1] %r#2 : (!quake.wire, !quake.wire) -> (!quake.wire, !quake.wire)
+  quake.wrap %a1 to %a : !quake.wire, !quake.ref
+  quake.wrap %s#0 to %b : !quake.wire, !quake.ref
+  quake.wrap %s#1 to %t : !quake.wire, !quake.ref
+  return
+}
+
+func.func @wire_ccz_3(%a: !quake.ref, %b: !quake.ref, %t: !quake.ref) {
+  %a0 = quake.unwrap %a : (!quake.ref) -> !quake.wire
+  %b0 = quake.unwrap %b : (!quake.ref) -> !quake.wire
+  %t0 = quake.unwrap %t : (!quake.ref) -> !quake.wire
+  %r:3 = quake.z [%a0, %b0 neg [true, true]] %t0 : (!quake.wire, !quake.wire, !quake.wire) -> (!quake.wire, !quake.wire, !quake.wire)
+  %a1 = quake.h %r#0 : (!quake.wire) -> !quake.wire
+  %s:2 = quake.x [%r#1] %r#2 : (!quake.wire, !quake.wire) -> (!quake.wire, !quake.wire)
+  quake.wrap %a1 to %a : !quake.wire, !quake.ref
+  quake.wrap %s#0 to %b : !quake.wire, !quake.ref
+  quake.wrap %s#1 to %t : !quake.wire, !quake.ref
+  return
+}

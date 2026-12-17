@@ -56,7 +56,8 @@ namespace {
 
 class Decomposer {
 public:
-  Decomposer(func::FuncOp func) : builder(func) {
+  Decomposer(func::FuncOp func, bool decomposeCCXCCZ)
+      : decomposeCCXCCZ(decomposeCCXCCZ), builder(func) {
     entryBlock = &(*func.getBody().begin());
   }
 
@@ -73,6 +74,11 @@ private:
 
   SmallVector<Value> createWireAncillas(Location loc, std::size_t numAncillas);
 
+  void emitCCXCCZ(Location loc, bool isX, MutableArrayRef<Value> controls,
+                  Value &target, DenseBoolArrayAttr negatedControls = {},
+                  bool isAdj = false);
+
+  bool decomposeCCXCCZ;
   OpBuilder builder;
   Block *entryBlock;
   SmallVector<Value> allocatedRefAncillas;
@@ -130,6 +136,31 @@ SmallVector<Value> Decomposer::createWireAncillas(Location loc,
   return ancillas;
 }
 
+/// Emit CCX/CCZ directly, expanding into H, T and CX gates when requested.
+/// Every primitive threads its wire results through the original operand slots.
+void Decomposer::emitCCXCCZ(Location loc, bool isX,
+                            MutableArrayRef<Value> controls, Value &target,
+                            DenseBoolArrayAttr negatedControls, bool isAdj) {
+  using namespace cudaq::quake;
+  if (!decomposeCCXCCZ) {
+    auto adj = isAdj ? builder.getUnitAttr() : UnitAttr{};
+    if (isX)
+      createAndThreadGate<XOp>(builder, loc, adj, {}, controls, target,
+                               negatedControls);
+    else
+      createAndThreadGate<ZOp>(builder, loc, adj, {}, controls, target,
+                               negatedControls);
+    return;
+  }
+
+  if (isX)
+    cudaq::emitCCXDecomposition(builder, loc, controls, target, negatedControls,
+                                /*decomposeCCZ=*/true);
+  else
+    cudaq::emitCCZDecomposition(builder, loc, controls, target,
+                                negatedControls);
+}
+
 /// The decomposition happens in 3 stages:
 /// 1. ancilla preparation
 /// 2. apply original gate
@@ -158,7 +189,7 @@ LogicalResult Decomposer::v_decomposition(cudaq::quake::OperatorInterface op) {
 
   // Leave CCX and CCZ for later decomposition
   if (numDecomposableCtrls == 2 &&
-      isa<cudaq::quake::XOp, cudaq::quake::ZOp>(op))
+      isa<cudaq::quake::XOp, cudaq::quake::ZOp>(op) && !decomposeCCXCCZ)
     return failure();
 
   builder.setInsertionPoint(op);
@@ -176,6 +207,20 @@ LogicalResult Decomposer::v_decomposition(cudaq::quake::OperatorInterface op) {
   auto originalTargets = op.getTargets();
   SmallVector<Value> targets(originalTargets.begin(), originalTargets.end());
   bool operandsAreRefOnly = isAllReferences(op);
+
+  // Two-control X/Z gates need no ancillas: expand them directly.
+  if (numDecomposableCtrls == 2 &&
+      isa<cudaq::quake::XOp, cudaq::quake::ZOp>(op)) {
+    emitCCXCCZ(loc, isa<cudaq::quake::XOp>(op), controls, targets.front(),
+               op.getNegatedControls()
+                   ? builder.getDenseBoolArrayAttr(negatedControls)
+                   : DenseBoolArrayAttr{},
+               op.isAdj());
+    auto finalWires = cudaq::quake::getWireValues(controls, targets);
+    for (auto [oldWire, finalWire] : llvm::zip_equal(op.getWires(), finalWires))
+      oldWire.replaceAllUsesWith(finalWire);
+    return success();
+  }
 
   // Ancilla allocation
   MutableArrayRef<Value> ancillas;
@@ -201,10 +246,8 @@ LogicalResult Decomposer::v_decomposition(cudaq::quake::OperatorInterface op) {
   // special case for setting the first ancilla where we use the first two
   // controls
   auto setFirstAncilla = [&](Value &ancilla) -> void {
-    cudaq::quake::createAndThreadGate<cudaq::quake::XOp>(
-        builder, loc,
-        /*isAdj=*/{},
-        /*parameters=*/{}, MutableArrayRef<Value>(controls.data(), 2), ancilla,
+    emitCCXCCZ(
+        loc, /*isX=*/true, MutableArrayRef<Value>(controls.data(), 2), ancilla,
         !negatedControls.empty() && (negatedControls[0] || negatedControls[1])
             ? builder.getDenseBoolArrayAttr(
                   {negatedControls[0], negatedControls[1]})
@@ -219,13 +262,10 @@ LogicalResult Decomposer::v_decomposition(cudaq::quake::OperatorInterface op) {
 
     cs = {controls[controlIdx], ancillas[controlAncillaIdx]};
     targetAncilla = ancillas[n];
-    cudaq::quake::createAndThreadGate<cudaq::quake::XOp>(
-        builder, loc,
-        /*isAdj=*/{},
-        /*parameters=*/{}, cs, targetAncilla,
-        !negatedControls.empty() && negatedControls[controlIdx]
-            ? builder.getDenseBoolArrayAttr({true, false})
-            : mlir::DenseBoolArrayAttr());
+    emitCCXCCZ(loc, /*isX=*/true, cs, targetAncilla,
+               !negatedControls.empty() && negatedControls[controlIdx]
+                   ? builder.getDenseBoolArrayAttr({true, false})
+                   : mlir::DenseBoolArrayAttr());
 
     // update control and ancilla values; for ref semantics, these are
     // effectively no-ops
@@ -242,16 +282,18 @@ LogicalResult Decomposer::v_decomposition(cudaq::quake::OperatorInterface op) {
   }
 
   // 2. Compute output
-  Operation *out;
   if (!isa<cudaq::quake::XOp, cudaq::quake::ZOp>(op)) {
-    out = createOperator(loc, name, parameters, ancillas.back(), targets,
-                         builder);
+    auto *out = createOperator(loc, name, parameters, ancillas.back(), targets,
+                               builder);
+    if (op.isAdj())
+      out->setAttr("is_adj", builder.getUnitAttr());
   } else {
     cs = {controls.back(), ancillas.back()};
-    out = createOperator(loc, name, parameters, cs, targets, builder);
-    if (!negatedControls.empty() && negatedControls.back())
-      out->setAttr("negated_qubit_controls",
-                   builder.getDenseBoolArrayAttr({true, false}));
+    emitCCXCCZ(loc, isa<cudaq::quake::XOp>(op), cs, targets.front(),
+               !negatedControls.empty() && negatedControls.back()
+                   ? builder.getDenseBoolArrayAttr({true, false})
+                   : DenseBoolArrayAttr{},
+               op.isAdj());
 
     // Update wire semantics handles for this created gate since we passed
     // in copies for the controls and not mutable references
@@ -260,10 +302,6 @@ LogicalResult Decomposer::v_decomposition(cudaq::quake::OperatorInterface op) {
       ancillas.back() = cs[1];
     }
   }
-
-  // Preserve the original gate's adjoint on the middle gate.
-  if (op.isAdj())
-    out->setAttr("is_adj", builder.getUnitAttr());
 
   // 3. Ancilla restoration
   // Replay the Toffolis in reverse to restore each ancilla to |0>
@@ -301,7 +339,7 @@ struct Decomposition
     if (func.isExternal())
       return;
 
-    Decomposer decomposer(func);
+    Decomposer decomposer(func, decomposeCCXCCZ);
     func.walk([&](cudaq::quake::OperatorInterface op) {
       if (failed(decomposer.v_decomposition(op)))
         return;

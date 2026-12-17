@@ -179,6 +179,23 @@ void selectDecompositionPatterns(mlir::RewritePatternSet &patterns,
                                  llvm::ArrayRef<std::string> targetBasis,
                                  llvm::ArrayRef<std::string> disabledPatterns);
 
+/// Emit an exact CCZ decomposition into CX and T gates. Controls must be two
+/// scalar ref/wire values, with one polarity entry per control when supplied.
+/// Wire values are updated in place without changing the control ordering.
+void emitCCZDecomposition(mlir::OpBuilder &builder, mlir::Location loc,
+                          llvm::MutableArrayRef<mlir::Value> controls,
+                          mlir::Value &target,
+                          mlir::DenseBoolArrayAttr negatedControls = {});
+
+/// Emit H-CCZ-H for CCX, optionally expanding the CCZ with the helper above.
+/// Without expansion, controls may also have control type. The caller handles
+/// replacing the original operation; this helper only emits and threads gates.
+void emitCCXDecomposition(mlir::OpBuilder &builder, mlir::Location loc,
+                          llvm::MutableArrayRef<mlir::Value> controls,
+                          mlir::Value &target,
+                          mlir::DenseBoolArrayAttr negatedControls = {},
+                          bool decomposeCCZ = false);
+
 void populateWithAllDecompositionPatterns(mlir::RewritePatternSet &patterns);
 
 /// Whether the registered decomposition patterns lower \p gate to

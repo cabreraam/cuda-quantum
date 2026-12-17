@@ -172,6 +172,63 @@ static LogicalResult checkAndExtractControls(cudaq::quake::OperatorInterface op,
   return success();
 }
 
+void cudaq::emitCCZDecomposition(OpBuilder &builder, Location loc,
+                                 MutableArrayRef<Value> controls, Value &target,
+                                 DenseBoolArrayAttr negatedControls) {
+  using cudaq::quake::createGate;
+  assert(controls.size() == 2 && "CCZ requires two scalar controls");
+  auto negC0 = false;
+  auto negC1 = false;
+  bool swapControls =
+      negatedControls && !negatedControls[0] && negatedControls[1];
+  if (negatedControls) {
+    negC0 = negatedControls[0];
+    negC1 = negatedControls[1];
+    // Normalize a lone negative control to the first logical position.
+    // Bind to the original slots below so returned wires retain their order.
+    if (!negC0 && negC1) {
+      negC0 = true;
+      negC1 = false;
+    }
+  }
+
+  Value &c0 = controls[swapControls ? 1 : 0];
+  Value &c1 = controls[swapControls ? 0 : 1];
+
+  createGate<cudaq::quake::XOp>(builder, loc, c1, target);
+  createGate<cudaq::quake::TOp>(builder, loc, /*isAdj=*/!negC0, target);
+  createGate<cudaq::quake::XOp>(builder, loc, c0, target);
+  createGate<cudaq::quake::TOp>(builder, loc, target);
+  createGate<cudaq::quake::XOp>(builder, loc, c1, target);
+  createGate<cudaq::quake::TOp>(builder, loc, /*isAdj=*/!negC1, target);
+  createGate<cudaq::quake::XOp>(builder, loc, c0, target);
+  createGate<cudaq::quake::TOp>(builder, loc, /*isAdj=*/negC0 && !negC1,
+                                target);
+
+  // The control phases commute with the diagonal CX-Tdg-CX block. Leave
+  // its final CX exposed so it can cancel with an identical following CX.
+  createGate<cudaq::quake::TOp>(builder, loc, /*isAdj=*/negC0, c1);
+  createGate<cudaq::quake::TOp>(builder, loc, /*isAdj=*/negC1, c0);
+  createGate<cudaq::quake::XOp>(builder, loc, c0, c1);
+  createGate<cudaq::quake::TOp>(builder, loc, /*isAdj=*/true, c1);
+  createGate<cudaq::quake::XOp>(builder, loc, c0, c1);
+}
+
+void cudaq::emitCCXDecomposition(OpBuilder &builder, Location loc,
+                                 MutableArrayRef<Value> controls, Value &target,
+                                 DenseBoolArrayAttr negatedControls,
+                                 bool decomposeCCZ) {
+  using namespace cudaq::quake;
+  assert(controls.size() == 2 && "CCX requires two scalar controls");
+  createGate<HOp>(builder, loc, target);
+  if (decomposeCCZ)
+    emitCCZDecomposition(builder, loc, controls, target, negatedControls);
+  else
+    createAndThreadGate<ZOp>(builder, loc, {}, {}, controls, target,
+                             negatedControls);
+  createGate<HOp>(builder, loc, target);
+}
+
 // From here on, we define the decomposition patterns ==========================
 #define CONCAT(a, b) CONCAT_INNER(a, b)
 #define CONCAT_INNER(a, b) a##b
@@ -1080,10 +1137,8 @@ struct CCXToCCZ
     Location loc = op->getLoc();
     Value target = op.getTarget();
 
-    createGate<cudaq::quake::HOp>(rewriter, loc, target);
-    auto zOp = createGate<cudaq::quake::ZOp>(rewriter, loc, controls, target);
-    zOp.setNegatedQubitControls(op.getNegatedQubitControls());
-    createGate<cudaq::quake::HOp>(rewriter, loc, target);
+    cudaq::emitCCXDecomposition(rewriter, loc, controls, target,
+                                op.getNegatedQubitControlsAttr());
 
     rewriter.replaceOp(op, cudaq::quake::getWireValues(controls, target));
     return success();
@@ -1262,41 +1317,8 @@ struct CCZToCX
     // Op info
     Location loc = op->getLoc();
     Value target = op.getTarget();
-    auto negC0 = false;
-    auto negC1 = false;
-    auto negatedControls = op.getNegatedQubitControls();
-    if (negatedControls) {
-      negC0 = (*negatedControls)[0];
-      negC1 = (*negatedControls)[1];
-      // The order of controls don't matter for the operation. However, this
-      // pattern relies on a normalization: if only one control is complemented,
-      // it must be the 0th one, which means that a negated 1th control implies
-      // a negated 0th. This normalization allow us to decompose more
-      // straightforwardly.
-      if (!negC0 && negC1) {
-        negC0 = true;
-        negC1 = false;
-        std::swap(controls[0], controls[1]);
-      }
-    }
-
-    createGate<cudaq::quake::XOp>(rewriter, loc, controls[1], target);
-    createGate<cudaq::quake::TOp>(rewriter, loc, /*isAdj=*/!negC0, target);
-    createGate<cudaq::quake::XOp>(rewriter, loc, controls[0], target);
-    createGate<cudaq::quake::TOp>(rewriter, loc, target);
-    createGate<cudaq::quake::XOp>(rewriter, loc, controls[1], target);
-    createGate<cudaq::quake::TOp>(rewriter, loc, /*isAdj=*/!negC1, target);
-    createGate<cudaq::quake::XOp>(rewriter, loc, controls[0], target);
-    createGate<cudaq::quake::TOp>(rewriter, loc, /*isAdj=*/negC0 && !negC1,
-                                  target);
-
-    // The control phases commute with the diagonal CX-Tdg-CX block. Leave
-    // its final CX exposed so it can cancel with an identical following CX.
-    createGate<cudaq::quake::TOp>(rewriter, loc, /*isAdj=*/negC0, controls[1]);
-    createGate<cudaq::quake::TOp>(rewriter, loc, /*isAdj=*/negC1, controls[0]);
-    createGate<cudaq::quake::XOp>(rewriter, loc, controls[0], controls[1]);
-    createGate<cudaq::quake::TOp>(rewriter, loc, /*isAdj=*/true, controls[1]);
-    createGate<cudaq::quake::XOp>(rewriter, loc, controls[0], controls[1]);
+    cudaq::emitCCZDecomposition(rewriter, loc, controls, target,
+                                op.getNegatedQubitControlsAttr());
 
     rewriter.replaceOp(op, cudaq::quake::getWireValues(controls, target));
     return success();

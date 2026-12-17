@@ -1622,10 +1622,19 @@ def MultiControlDecomposition :
     Pauli-X and Pauli-Z operations add _N_ - 2 qubits, while other operations
     add _N_ - 1 qubits, where _N_ is the number of controls.
 
+    By default, doubly controlled X/Z gates are left for gate-basis
+    decomposition. With `decompose-ccx-ccz`, both input and generated CCX/CCZ
+    gates are expanded directly into H, T, and CX gates without extra ancillas.
+
     Note: When a `veq` is used as control, we need to know its size to be able
     to decompose. In such cases, all qubits will be extracted. If the size is
     unknown at compilation-time, the pass leaves the operation as-is.
   }];
+
+  let options = [
+    Option<"decomposeCCXCCZ", "decompose-ccx-ccz", "bool",
+      /*default=*/"false", "Also decompose doubly controlled X and Z gates.">
+  ];
 }
 
 def NormalizeAtomicQuantumRegions :

@@ -7,6 +7,7 @@
 // ========================================================================== //
 
 // RUN: cudaq-opt -pass-pipeline='builtin.module(func.func(multicontrol-decomposition))' %s | FileCheck %s
+// RUN: cudaq-opt -verify-each -pass-pipeline='builtin.module(func.func(multicontrol-decomposition{decompose-ccx-ccz=true}))' %s | FileCheck %s --check-prefix=EXPAND --implicit-check-not='quake.{{[xz]}} {{\[[^]]*,}}'
 
 // should decompose into a 1 ancilla prep op, the new `quake.r1` with one control, and 1 ancilla restoration op
 // finally, we sink the wire ancilla
@@ -33,6 +34,15 @@ func.func @mixed_ccr1(%c0: !quake.ref, %c1: !quake.wire, %t: !quake.wire)
   %r:2 = quake.r1 (%angle) [%c0, %c1] %t : (f64, !quake.ref, !quake.wire, !quake.wire) -> (!quake.wire, !quake.wire)
   return %r#0, %r#1 : !quake.wire, !quake.wire
 }
+// EXPAND-LABEL: func.func @mixed_ccr1(
+// EXPAND: quake.null_wire
+// EXPAND: quake.h
+// EXPAND: quake.t<adj>
+// EXPAND: quake.r1
+// EXPAND: quake.t<adj>
+// EXPAND: quake.h
+// EXPAND: quake.sink
+// EXPAND-NEXT: return
 // CHECK-LABEL: func.func @mixed_ccr1(
 // CHECK-SAME: %[[REF:[^ :]+]]: !quake.ref, %[[CTRL:[^ :]+]]: !quake.wire, %[[TARGET:[^ :]+]]: !quake.wire
 // CHECK: %[[ANGLE:[^ ]+]] = arith.constant
